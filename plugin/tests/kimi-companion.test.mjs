@@ -188,12 +188,18 @@ function pathToImport(relative) {
   const launch = runCli(["task", "--background", "never ending"], { env, cwd });
   assert.equal(launch.status, 0);
   const jobId = launch.stdout.match(/as (task-[a-z0-9-]+)\./)?.[1];
+  // "running" is written before the worker opens a client, so it is not
+  // evidence of a turn. Cancelling on that signal kills the worker with no
+  // sessionId, session/cancel is never sent, and the later probe fails for
+  // the whole window (no broker, or a prompt left holding the broker).
+  // "Turn started" is logged immediately before session/prompt.
   const running = await pollUntil(() => {
     const status = runCli(["status", jobId, "--json"], { env, cwd });
     const snapshot = status.status === 0 ? JSON.parse(status.stdout) : null;
-    return snapshot?.job.status === "running" ? snapshot : null;
-  }, 10_000);
-  assert.ok(running, "job never reached running state");
+    const turnStarted = (snapshot?.job.progressPreview ?? []).some((line) => /Turn started/.test(line));
+    return snapshot?.job.threadId && turnStarted ? snapshot : null;
+  }, 15_000);
+  assert.ok(running, "background turn never reached the broker");
 
   const cancel = runCli(["cancel", jobId], { env, cwd });
   assert.equal(cancel.status, 0, `cancel failed: ${cancel.stderr}`);
@@ -206,28 +212,49 @@ function pathToImport(relative) {
   // session/new — a fixture "cancellable" prompt would hold by design, so a
   // follow-up task is the wrong instrument here.
   const probeScript = `
-    const deadman = setTimeout(() => process.exit(3), 5000);
+    const deadman = setTimeout(() => {
+      process.stderr.write("probe timed out\\n");
+      process.exit(3);
+    }, 10000);
     (async () => {
-      const { AcpClient } = await import(process.argv[2]);
+      const { AcpClient, BROKER_BUSY_RPC_CODE } = await import(process.argv[2]);
       const { loadBrokerSession } = await import(process.argv[3]);
       const endpoint = loadBrokerSession(process.argv[1])?.endpoint;
-      if (!endpoint) process.exit(4);
+      if (!endpoint) {
+        process.stderr.write("no broker endpoint\\n");
+        process.exit(4);
+      }
       const client = await AcpClient.connect(process.argv[1], { brokerEndpoint: endpoint });
-      await client.request("session/new", { cwd: process.argv[1], mcpServers: [] });
+      try {
+        await client.request("session/new", { cwd: process.argv[1], mcpServers: [] });
+      } catch (error) {
+        const busy = error?.code === BROKER_BUSY_RPC_CODE;
+        process.stderr.write((busy ? "broker busy" : error?.message ?? "session/new failed") + "\\n");
+        await client.close().catch(() => {});
+        process.exit(busy ? 2 : 5);
+      }
       await client.close();
       clearTimeout(deadman);
       process.exit(0);
-    })().catch(() => process.exit(5));
+    })().catch((error) => {
+      process.stderr.write((error?.message ?? "probe failed") + "\\n");
+      process.exit(5);
+    });
   `;
+  let lastProbe = null;
   const probeOk = await pollUntil(() => {
     const probe = spawnSync(
       process.execPath,
       ["-e", probeScript, cwd, pathToImport("../scripts/lib/acp-client.mjs"), pathToImport("../scripts/lib/broker-lifecycle.mjs")],
-      { env, cwd, encoding: "utf8", timeout: 10_000 }
+      { env, cwd, encoding: "utf8", timeout: 12_000 }
     );
+    lastProbe = probe;
     return probe.status === 0 ? true : null;
-  }, 10_000, 500);
-  assert.ok(probeOk, "broker stayed busy after cancel");
+  }, 15_000, 250);
+  assert.ok(
+    probeOk,
+    `broker stayed busy after cancel (status=${lastProbe?.status} stderr=${(lastProbe?.stderr ?? "").trim()})`
+  );
   shutdownBroker(env, cwd);
 }
 
