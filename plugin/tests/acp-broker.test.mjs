@@ -321,12 +321,17 @@ await withBroker("basic", async (session, cwd) => {
   });
   assert.equal(session, null, "a broker whose agent hangs at initialize must not be reported ready");
   await new Promise((resolve) => setTimeout(resolve, 300));
-  const { execSync } = await import("node:child_process");
-  let leftover = "";
-  try {
-    leftover = execSync("pgrep -f hang-init || true", { encoding: "utf8" }).trim();
-  } catch {}
-  assert.equal(leftover, "", `hung broker/agent processes leaked: ${leftover}`);
+  const { spawnSync } = await import("node:child_process");
+  // Read the process table, then match `hang-init` in-process. `pgrep -f`
+  // via execSync also matches the `sh -c` wrapper (and pgrep itself), whose
+  // argv contains the needle, so a clean teardown looks like a leak.
+  const ps = spawnSync("ps", ["ax", "-o", "pid=,command="], { encoding: "utf8" }).stdout ?? "";
+  const leftover = ps
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /hang-init/.test(line))
+    .filter((line) => !/\bpgrep\b|\bsh -c\b|\bzsh\b|\beval\b|node -e |-o pid=/.test(line));
+  assert.deepEqual(leftover, [], `hung broker/agent processes leaked:\n${leftover.join("\n")}`);
 }
 
 // 13. Concurrent ensureBrokerSession: exactly one broker survives in state
